@@ -147,12 +147,12 @@
 <script>
 // ===== PROVIDER CONFIG =====
 const PROVIDERS={
-  openai:{name:"OpenAI",base:"https://api.openai.com/v1",model:"gpt-4o-mini",fmt:"openai"},
-  openrouter:{name:"OpenRouter",base:"https://openrouter.ai/api/v1",model:"google/gemini-2.0-flash-001",fmt:"openai"},
-  groq:{name:"Groq",base:"https://api.groq.com/openai/v1",model:"llama-3.3-70b-versatile",fmt:"openai"},
-  nvidia:{name:"Nvidia NIM",base:"https://integrate.api.nvidia.com/v1",model:"meta/llama-3.1-70b-instruct",fmt:"openai"},
-  gemini:{name:"Google Gemini",base:"https://generativelanguage.googleapis.com/v1beta",model:"gemini-2.0-flash",fmt:"gemini"},
-  claude:{name:"Anthropic Claude",base:"https://api.anthropic.com/v1",model:"claude-sonnet-4-20250514",fmt:"anthropic"},
+  openai:{name:"OpenAI",base:"https://api.openai.com/v1",model:"gpt-6-luna",fmt:"openai"},
+  openrouter:{name:"OpenRouter",base:"https://openrouter.ai/api/v1",model:"openai/gpt-oss-120b",fmt:"openai"},
+  groq:{name:"Groq",base:"https://api.groq.com/openai/v1",model:"openai/gpt-oss-120b",fmt:"openai"},
+  nvidia:{name:"Nvidia NIM",base:"https://integrate.api.nvidia.com/v1",model:"openai/gpt-oss-120b",fmt:"openai"},
+  gemini:{name:"Google Gemini",base:"https://generativelanguage.googleapis.com/v1beta",model:"gemini-flash-lite-latest",fmt:"gemini"},
+  claude:{name:"Anthropic Claude",base:"https://api.anthropic.com/v1",model:"claude-sonnet-5-6",fmt:"anthropic"},
   custom:{name:"Custom",base:"",model:"",fmt:"openai"}
 };
 
@@ -179,6 +179,14 @@ const CATS={
 let CAT_NAMES = Object.keys(CATS).filter(c => c !== 'Other');
 const YT_REGEX=/(?:https?:\/\/)?(?:www\.|m\.)?(?:youtube\.com\/(?:watch\?(?:[^&\s]*&)*v=|embed\/|shorts\/|live\/)|youtu\.be\/)([a-zA-Z0-9_-]{11})/g;
 let allResults=[];
+
+// Match whole words (allowing plural/-ing/-ed endings). A plain substring test filed
+// "The Most Expensive House" under Music because "Most" contains "ost".
+const KW_RX={};
+function hasKeyword(lower,kw){
+  const rx=KW_RX[kw]||(KW_RX[kw]=new RegExp('(?<![\\p{L}\\p{N}])'+kw.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'(?:e?s|e?d|e?rs?|ing)?(?![\\p{L}\\p{N}])','u'));
+  return rx.test(lower);
+}
 
 // Dynamic Category Management
 function renderDynCategories() {
@@ -321,7 +329,8 @@ function extractLinks(text){
 async function checkThumb(videoId){
   return new Promise(resolve=>{
     const img=new Image();
-    img.onload=()=>resolve(true);
+    // YouTube answers with a 120px grey placeholder image for removed videos, so "it loaded" isn't enough
+    img.onload=()=>resolve(img.naturalWidth>120);
     img.onerror=()=>resolve(false);
     img.src=`https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`;
     setTimeout(()=>resolve(false),4000);
@@ -386,6 +395,19 @@ async function fetchTitle(videoId){
 }
 
 
+// Fetch titles a few at a time; one by one took minutes for a long chat
+async function fetchTitles(ids,titleMap,onProgress){
+  let next=0,done=0;
+  const worker=async()=>{
+    while(next<ids.length){
+      const id=ids[next++];
+      titleMap.set(id,await fetchTitle(id));
+      onProgress?.(++done);
+    }
+  };
+  await Promise.all(Array.from({length:5},worker));
+}
+
 // ===== STEP 3: ML CATEGORIZATION (Tier 1) =====
 function categorizeML(title){
   const lower=title.toLowerCase();
@@ -396,7 +418,7 @@ function categorizeML(title){
     if (cat !== 'Other' && !CAT_NAMES.includes(cat)) continue; // Skip categories removed by user
     let tw=0;const matched=[];
     for(const[kw,w]of Object.entries(cfg.kw)){
-      if(lower.includes(kw)){tw+=w;matched.push({keyword:kw,weight:w})}
+      if(hasKeyword(lower,kw)){tw+=w;matched.push({keyword:kw,weight:w})}
     }
     // Confidence via tanh normalization
     let conf=Math.tanh(tw/(3+totalWords*0.3))*0.95;
@@ -408,7 +430,8 @@ function categorizeML(title){
   }
   const sorted=Object.entries(scores).sort((a,b)=>b[1].confidence-a[1].confidence);
   const best=sorted[0];
-  return{category:best[0],confidence:best[1].confidence,matched:best[1].matched,allScores:scores,sorted};
+  // With no keyword hits every score is 0 and sorting just leaves the first category (Music) on top
+  return{category:best[1].confidence>0?best[0]:'Other',confidence:best[1].confidence,matched:best[1].matched,allScores:scores,sorted};
 }
 
 // ===== STEP 4: LLM CATEGORIZATION (Tier 2) =====
@@ -462,15 +485,18 @@ async function callLLM(systemPrompt,userPrompt,maxTokens=80){
     url=`${base}/chat/completions`;
     headers={"Content-Type":"application/json","Authorization":`Bearer ${key}`};
     if(prov==='openrouter')headers["HTTP-Referer"]="https://yt-chat-categorizer.app";
-    body={model:mdl,messages:[{role:"system",content:systemPrompt},{role:"user",content:userPrompt}],temperature:0.3,max_tokens:maxTokens};
+    body={model:mdl,messages:[{role:"system",content:systemPrompt},{role:"user",content:userPrompt}]};
+    // OpenAI's current models reject max_tokens; the other OpenAI-style APIs still use it
+    body[prov==='openai'?'max_completion_tokens':'max_tokens']=maxTokens;
   }else if(fmt==='gemini'){
-    url=`${base}/models/${mdl}:generateContent?key=${key}`;
-    headers={"Content-Type":"application/json"};
-    body={contents:[{parts:[{text:systemPrompt+"\n\n"+userPrompt}]}],generationConfig:{temperature:0.3,maxOutputTokens:maxTokens}};
+    // Key goes in a header, not the URL: the URL is shown in the trace and saved by "Export JSON"
+    url=`${base}/models/${mdl}:generateContent`;
+    headers={"Content-Type":"application/json","x-goog-api-key":key};
+    body={contents:[{parts:[{text:systemPrompt+"\n\n"+userPrompt}]}],generationConfig:{maxOutputTokens:maxTokens}};
   }else if(fmt==='anthropic'){
     url=`${base}/messages`;
     headers={"Content-Type":"application/json","x-api-key":key,"anthropic-version":"2023-06-01","anthropic-dangerous-direct-browser-access":"true"};
-    body={model:mdl,system:systemPrompt,messages:[{role:"user",content:userPrompt}],max_tokens:maxTokens,temperature:0.3};
+    body={model:mdl,system:systemPrompt,messages:[{role:"user",content:userPrompt}],max_tokens:maxTokens};
   }
 
   let resp;
@@ -486,8 +512,8 @@ async function callLLM(systemPrompt,userPrompt,maxTokens=80){
   const data=await resp.json();
   let text='';
   if(fmt==='openai')text=data.choices?.[0]?.message?.content||'';
-  else if(fmt==='gemini')text=data.candidates?.[0]?.content?.parts?.[0]?.text||'';
-  else if(fmt==='anthropic')text=data.content?.[0]?.text||'';
+  else if(fmt==='gemini')text=(data.candidates?.[0]?.content?.parts||[]).filter(p=>p.text&&!p.thought).map(p=>p.text).join('');
+  else if(fmt==='anthropic')text=(data.content||[]).filter(b=>b.type==='text').map(b=>b.text).join(''); // a thinking block may come first
   return{text,url,body,key};
 }
 
@@ -500,7 +526,7 @@ Identify 4-10 additional niche categories that are strongly represented in this 
 Respond with ONLY a comma-separated list of these new category names. Each must be 1-2 words. Do NOT include any of the primary categories.`;
   const usr=`Here are ${sample.length} YouTube video titles. What specific content categories are represented that aren't in the standard primary list?\n\n${sample.map((t,i)=>`${i+1}. ${t}`).join('\n')}`;
   try{
-    const{text}=await callLLM(sys,usr,150);
+    const{text}=await callLLM(sys,usr,4000);
     return text.split(',').map(s=>s.trim().replace(/[^a-zA-Z0-9 &\-]/g,'').trim()).filter(s=>s.length>1&&s.length<30);
   }catch(e){
     console.warn('Discovery phase failed:',e.message);
@@ -516,10 +542,10 @@ async function categorizeLLMBatch(items, extraCats=[]){
   let lastRaw='',lastError='';
 
   // We are requesting JSON array output.
-  // maxTokens must be larger for batch (e.g. 1500 for 50 items)
+  // The limit also covers the model's own reasoning, so leave plenty of room
   for(let attempt=0;attempt<3;attempt++){
     try{
-      const{text,url,body}=await callLLM(sys,usr,2500);
+      const{text,url,body}=await callLLM(sys,usr,8000);
       lastRaw=text;
       
       // Clean up markdown fences if LLM ignored instructions
@@ -555,8 +581,20 @@ async function categorizeLLMBatch(items, extraCats=[]){
 }
 
 // ===== MAIN PIPELINE =====
+let processing=false;
 async function handleFile(file){
-  if(!file.name.endsWith('.txt')){showToast('Please upload a .txt file','error');return}
+  if(processing){showToast('Still working on the previous file','error');return}
+  processing=true;
+  try{await processFile(file)}
+  catch(e){
+    console.error(e);
+    progressSection.style.display='none';
+    showToast(`Something went wrong: ${e.message}`,'error');
+  }finally{processing=false}
+}
+
+async function processFile(file){
+  if(!file.name.toLowerCase().endsWith('.txt')){showToast('Please upload a .txt file','error');return}
   const text=await file.text();
   const links=extractLinks(text);
   if(!links.length){showToast('No YouTube links found in file','error');return}
@@ -626,20 +664,15 @@ async function handleFile(file){
       } catch(e) {
         // Fallback to oEmbed if API fails
         console.warn('YT API failed:', e);
-        for(const id of chunk) {
-          titleMap.set(id, await fetchTitle(id));
-        }
+        if(i===0) showToast('YouTube API key did not work, using the slower method','error');
+        await fetchTitles(chunk,titleMap);
       }
     }
   } else {
-    // Slow serial fetch via oEmbed
-    for(let i=0;i<links.length;i++){
-      const link=links[i];
-      progressBar.style.width=Math.round(((i+1)/links.length)*33)+'%';
-      progressText.textContent=link.url;
-      titleMap.set(link.videoId,await fetchTitle(link.videoId));
-      if(i<links.length-1)await new Promise(r=>setTimeout(r,150));
-    }
+    await fetchTitles(links.map(l=>l.videoId),titleMap,done=>{
+      progressBar.style.width=Math.round((done/links.length)*33)+'%';
+      progressText.textContent=`${done} of ${links.length} titles`;
+    });
   }
 
   // ── Phase 1 (optional): LLM discovery ──
@@ -1053,7 +1086,7 @@ function escHtml(s){if(!s)return'';const d=document.createElement('div');d.textC
 function exportCSV(){
   const rows=[['URL','Video ID','Title','Author','Category','Confidence','Tier'].join(',')];
   allResults.forEach(r=>rows.push([r.url,r.videoId,`"${(r.title||'').replace(/"/g,'""')}"`,`"${(r.author||'').replace(/"/g,'""')}"`,r.category,r.confidence.toFixed(3),r.tier].join(',')));
-  download('yt-categorized.csv',rows.join('\n'),'text/csv');
+  download('yt-categorized.csv','\ufeff'+rows.join('\n'),'text/csv'); // BOM: lets Excel read non-English titles
 }
 function exportJSON(){download('yt-categorized.json',JSON.stringify(allResults,null,2),'application/json')}
 function copyResults(){
